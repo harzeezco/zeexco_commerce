@@ -97,6 +97,10 @@ func (s *AuthenticationService) Login(
 	if err != nil {
 		return AuthenticationResult{}, fmt.Errorf("find login user: %w", err)
 	}
+	if user.PasswordHash == "" {
+		_ = s.passwords.Verify(s.dummyHash, command.Password)
+		return AuthenticationResult{}, ErrInvalidCredentials
+	}
 	if s.passwords.Verify(user.PasswordHash, command.Password) != nil {
 		return AuthenticationResult{}, ErrInvalidCredentials
 	}

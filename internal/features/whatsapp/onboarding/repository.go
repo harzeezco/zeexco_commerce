@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/harzeezco/zeexco_commerce/internal/features/authentication/merchantaccount"
 	authmodels "github.com/harzeezco/zeexco_commerce/internal/features/authentication/models"
-	businessmodels "github.com/harzeezco/zeexco_commerce/internal/features/business/models"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -41,6 +41,17 @@ func (r *Repository) PrepareWelcome(
 	defer func() { _ = tx.Rollback(context.Background()) }()
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, ProviderMetaWhatsApp+":"+providerUserID); err != nil {
 		return WelcomePreparation{}, fmt.Errorf("lock onboarding identity: %w", err)
+	}
+	// Identity resolution happened before this transaction. Registration may
+	// have completed since then; do not invite an already registered sender.
+	var registered bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM whatsapp_identities WHERE provider=$1 AND provider_user_id=$2
+	)`, ProviderMetaWhatsApp, providerUserID).Scan(&registered); err != nil {
+		return WelcomePreparation{}, fmt.Errorf("recheck onboarding identity: %w", err)
+	}
+	if registered {
+		return WelcomePreparation{}, nil
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE whatsapp_onboarding_sessions
@@ -102,24 +113,24 @@ func (r *Repository) PrepareWelcome(
 	return WelcomePreparation{Session: session, Send: true}, nil
 }
 
-func (r *Repository) MarkWelcomeSent(ctx context.Context, sessionID string, sentAt time.Time) error {
+func (r *Repository) MarkWelcomeSent(ctx context.Context, sessionID string, tokenHash []byte, sentAt time.Time) error {
 	_, err := r.db.Exec(ctx, `
 		UPDATE whatsapp_onboarding_sessions
 		SET welcome_sent_at = $2, welcome_delivery_started_at = NULL, updated_at = $2
-		WHERE id = $1 AND welcome_sent_at IS NULL
-	`, sessionID, sentAt)
+		WHERE id = $1 AND welcome_sent_at IS NULL AND token_hash = $3
+	`, sessionID, sentAt, tokenHash)
 	if err != nil {
 		return fmt.Errorf("mark onboarding welcome sent: %w", err)
 	}
 	return nil
 }
 
-func (r *Repository) ReleaseWelcomeClaim(ctx context.Context, sessionID string) error {
+func (r *Repository) ReleaseWelcomeClaim(ctx context.Context, sessionID string, tokenHash []byte) error {
 	_, err := r.db.Exec(ctx, `
 		UPDATE whatsapp_onboarding_sessions
 		SET welcome_delivery_started_at = NULL, updated_at = NOW()
-		WHERE id = $1 AND welcome_sent_at IS NULL
-	`, sessionID)
+		WHERE id = $1 AND welcome_sent_at IS NULL AND token_hash = $2
+	`, sessionID, tokenHash)
 	return err
 }
 
@@ -149,6 +160,21 @@ func (r *Repository) Complete(
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
+	// Match web registration and welcome preparation's lock order: identity
+	// first, then session. Re-read the token under the row lock after waiting,
+	// since welcome retries can rotate it.
+	var provider, providerUserID string
+	err = tx.QueryRow(ctx, `SELECT provider,provider_user_id FROM whatsapp_onboarding_sessions WHERE token_hash=$1`, tokenHash).Scan(&provider, &providerUserID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Completion{}, ErrInvalidSession
+	}
+	if err != nil {
+		return Completion{}, fmt.Errorf("find onboarding identity: %w", err)
+	}
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, provider+":"+providerUserID); err != nil {
+		return Completion{}, fmt.Errorf("lock onboarding completion identity: %w", err)
+	}
+
 	var session Session
 	err = scanSession(tx.QueryRow(ctx, `
 		SELECT `+sessionColumns+`
@@ -176,62 +202,11 @@ func (r *Repository) Complete(
 		return Completion{}, ErrSessionExpired
 	}
 
-	registration := authmodels.Registration{}
-	err = tx.QueryRow(ctx, `
-		INSERT INTO users (first_name, last_name, email, password_hash, status)
-		VALUES ($1, $2, NULLIF($3, ''), NULL, $4)
-		RETURNING id::text, first_name, last_name, COALESCE(email, ''), status, created_at, updated_at
-	`, input.FirstName, input.LastName, input.Email, authmodels.UserStatusActive).Scan(
-		&registration.User.ID, &registration.User.FirstName, &registration.User.LastName,
-		&registration.User.Email, &registration.User.Status, &registration.User.CreatedAt,
-		&registration.User.UpdatedAt,
-	)
-	if uniqueConstraint(err, "users_email_unique") {
-		return Completion{}, authmodels.ErrEmailAlreadyRegistered
-	}
+	registration, err := (merchantaccount.Service{}).Create(ctx, tx, merchantaccount.TrustedIdentity{
+		Provider: session.Provider, ProviderUserID: session.ProviderUserID,
+		Source: "WHATSAPP_ONBOARDING", OnboardingSessionID: session.ID,
+	}, input)
 	if err != nil {
-		return Completion{}, fmt.Errorf("create onboarding user: %w", err)
-	}
-	err = tx.QueryRow(ctx, `
-		INSERT INTO businesses (name, status) VALUES ($1, $2)
-		RETURNING id::text, name, status, created_at, updated_at
-	`, input.BusinessName, businessmodels.StatusActive).Scan(
-		&registration.Business.ID, &registration.Business.Name, &registration.Business.Status,
-		&registration.Business.CreatedAt, &registration.Business.UpdatedAt,
-	)
-	if err != nil {
-		return Completion{}, fmt.Errorf("create onboarding business: %w", err)
-	}
-	err = tx.QueryRow(ctx, `
-		INSERT INTO business_memberships (business_id, user_id, role)
-		VALUES ($1, $2, $3)
-		RETURNING id::text, business_id::text, user_id::text, role, created_at
-	`, registration.Business.ID, registration.User.ID, businessmodels.RoleOwner).Scan(
-		&registration.Membership.ID, &registration.Membership.BusinessID,
-		&registration.Membership.UserID, &registration.Membership.Role,
-		&registration.Membership.CreatedAt,
-	)
-	if err != nil {
-		return Completion{}, fmt.Errorf("create onboarding owner membership: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO whatsapp_identities (user_id, provider, provider_user_id)
-		VALUES ($1, $2, $3)
-	`, registration.User.ID, session.Provider, session.ProviderUserID); uniqueConstraint(err, "whatsapp_identity_unique") {
-		return Completion{}, ErrIdentityConflict
-	} else if err != nil {
-		return Completion{}, fmt.Errorf("link onboarding WhatsApp identity: %w", err)
-	}
-	if err := insertOnboardingAudit(ctx, tx, registration.User.ID, registration.Business.ID, session.ID, "USER_REGISTERED"); err != nil {
-		return Completion{}, err
-	}
-	if err := insertOnboardingAudit(ctx, tx, registration.User.ID, registration.Business.ID, session.ID, "BUSINESS_CREATED"); err != nil {
-		return Completion{}, err
-	}
-	if err := insertOnboardingAudit(ctx, tx, registration.User.ID, registration.Business.ID, session.ID, "WHATSAPP_IDENTITY_LINKED"); err != nil {
-		return Completion{}, err
-	}
-	if err := insertOnboardingAudit(ctx, tx, registration.User.ID, registration.Business.ID, session.ID, "WHATSAPP_ONBOARDING_COMPLETED"); err != nil {
 		return Completion{}, err
 	}
 	err = scanSession(tx.QueryRow(ctx, `

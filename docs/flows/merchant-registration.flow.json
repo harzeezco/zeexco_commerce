@@ -2,13 +2,15 @@
   "version": "7.3",
   "data_api_version": "3.0",
   "routing_model": {
-    "REGISTRATION": []
+    "REGISTRATION": [
+      "SUCCESS"
+    ]
   },
   "screens": [
     {
       "id": "REGISTRATION",
       "title": "Set up your business",
-      "terminal": true,
+      "terminal": false,
       "data": {
         "has_error": {
           "type": "boolean",
@@ -77,6 +79,55 @@
                 }
               }
             ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SUCCESS",
+      "title": "Account ready",
+      "terminal": true,
+      "success": true,
+      "data": {
+        "extension_message_response": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "properties": {
+                "flow_token": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "__example__": {
+            "params": {
+              "flow_token": "opaque-token"
+            }
+          }
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "TextHeading",
+            "text": "Your account is ready"
+          },
+          {
+            "type": "TextBody",
+            "text": "Create your first product next."
+          },
+          {
+            "type": "Footer",
+            "label": "Continue",
+            "on-click-action": {
+              "name": "complete",
+              "payload": {
+                "flow_token": "${data.extension_message_response.params.flow_token}"
+              }
+            }
           }
         ]
       }

@@ -6,6 +6,14 @@ type Config struct {
 	AppEnv                             string
 	Port                               string
 	DatabaseURL                        string
+	WhatsAppOTPTemplateName            string
+	WhatsAppOTPTemplateLanguage        string
+	WhatsAppOTPHMACSecretBase64        string
+	WhatsAppOTPTTL                     string
+	WhatsAppOTPProofTTL                string
+	WhatsAppOTPMaxAttempts             string
+	WhatsAppOTPResendInterval          string
+	WhatsAppOTPMaxRequestsPerHour      string
 	WhatsAppWebhookVerifyToken         string
 	MetaAppSecret                      string
 	WhatsAppAccessToken                string
@@ -61,6 +69,14 @@ func Load() Config {
 		AppEnv:                             getEnv("APP_ENV", "development"),
 		Port:                               getEnv("PORT", "8080"),
 		DatabaseURL:                        os.Getenv("DATABASE_URL"),
+		WhatsAppOTPTemplateName:            os.Getenv("WHATSAPP_OTP_TEMPLATE_NAME"),
+		WhatsAppOTPTemplateLanguage:        getEnv("WHATSAPP_OTP_TEMPLATE_LANGUAGE", "en_US"),
+		WhatsAppOTPHMACSecretBase64:        os.Getenv("WHATSAPP_OTP_HMAC_SECRET_BASE64"),
+		WhatsAppOTPTTL:                     getEnv("WHATSAPP_OTP_TTL", "5m"),
+		WhatsAppOTPProofTTL:                getEnv("WHATSAPP_OTP_PROOF_TTL", "10m"),
+		WhatsAppOTPMaxAttempts:             getEnv("WHATSAPP_OTP_MAX_ATTEMPTS", "5"),
+		WhatsAppOTPResendInterval:          getEnv("WHATSAPP_OTP_RESEND_INTERVAL", "1m"),
+		WhatsAppOTPMaxRequestsPerHour:      getEnv("WHATSAPP_OTP_MAX_REQUESTS_PER_HOUR", "5"),
 		WhatsAppWebhookVerifyToken:         os.Getenv("WHATSAPP_WEBHOOK_VERIFY_TOKEN"),
 		MetaAppSecret:                      os.Getenv("META_APP_SECRET"),
 		WhatsAppAccessToken:                os.Getenv("WHATSAPP_ACCESS_TOKEN"),

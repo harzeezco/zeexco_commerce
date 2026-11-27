@@ -27,8 +27,8 @@ func TestMerchantRegistrationFlowJSONContract(t *testing.T) {
 		t.Fatalf("invalid Flow JSON: %v", err)
 	}
 	if document.Version != "7.3" || document.DataAPIVersion != DataAPIVersion ||
-		len(document.Screens) != 1 || document.Screens[0].ID != RegistrationScreen ||
-		!document.Screens[0].Terminal {
+		len(document.Screens) != 2 || document.Screens[0].ID != RegistrationScreen ||
+		document.Screens[0].Terminal || document.Screens[1].ID != SuccessScreen || !document.Screens[1].Terminal {
 		t.Fatalf("unexpected Flow document contract: %#v", document)
 	}
 	serialized := string(raw)

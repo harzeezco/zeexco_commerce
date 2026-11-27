@@ -27,6 +27,7 @@ import (
 )
 
 func TestPostgresWebAuthenticationFoundation(t *testing.T) {
+	t.Run("pending login requires email verification", testPostgresPendingLogin)
 	t.Run("login persists only refresh digest", testPostgresLogin)
 	t.Run("refresh rotates and old token fails", testPostgresRefreshRotation)
 	t.Run("expired refresh fails closed", testPostgresExpiredRefresh)
@@ -35,10 +36,39 @@ func TestPostgresWebAuthenticationFoundation(t *testing.T) {
 	t.Run("concurrent refresh has one winner", testPostgresConcurrentRefresh)
 }
 
+func testPostgresPendingLogin(t *testing.T) {
+	ctx := context.Background()
+	pool := migratedRegistrationTestPool(t, ctx)
+	registerIntegrationUser(t, ctx, pool, "pending-login@example.com")
+	authService, _ := postgresAuthenticationService(t, pool)
+	tokens, err := emailverification.NewTokenManager(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verification, err := emailverification.NewService(emailverification.NewRepository(pool), tokens, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authService.SetPendingVerificationService(verification)
+	for _, test := range []struct {
+		email, password string
+		want            error
+	}{
+		{"pending-login@example.com", integrationPassword, services.ErrEmailVerificationRequired},
+		{"pending-login@example.com", "incorrect-password", services.ErrInvalidCredentials},
+		{"unknown@example.com", integrationPassword, services.ErrInvalidCredentials},
+	} {
+		if _, err := authService.Login(ctx, services.LoginCommand{Email: test.email, Password: test.password}); !errors.Is(err, test.want) {
+			t.Fatalf("login error=%v, want %v", err, test.want)
+		}
+	}
+	assertTableCount(t, ctx, pool, "refresh_sessions", 0)
+}
+
 func testPostgresExpiredRefresh(t *testing.T) {
 	ctx := context.Background()
 	pool := migratedRegistrationTestPool(t, ctx)
-	registerIntegrationUser(t, ctx, pool, "expired-refresh@example.com")
+	registerVerifiedIntegrationUser(t, ctx, pool, "expired-refresh@example.com")
 	authService, _ := postgresAuthenticationService(t, pool)
 	login, err := authService.Login(ctx, services.LoginCommand{
 		Email: "expired-refresh@example.com", Password: integrationPassword,
@@ -61,7 +91,7 @@ func testPostgresExpiredRefresh(t *testing.T) {
 func testPostgresLogin(t *testing.T) {
 	ctx := context.Background()
 	pool := migratedRegistrationTestPool(t, ctx)
-	registration := registerIntegrationUser(t, ctx, pool, "login@example.com")
+	registration := registerVerifiedIntegrationUser(t, ctx, pool, "login@example.com")
 	authService, tokens := postgresAuthenticationService(t, pool)
 	result, err := authService.Login(ctx, services.LoginCommand{
 		Email: " LOGIN@Example.com ", Password: integrationPassword,
@@ -87,7 +117,7 @@ func testPostgresLogin(t *testing.T) {
 func testPostgresRefreshRotation(t *testing.T) {
 	ctx := context.Background()
 	pool := migratedRegistrationTestPool(t, ctx)
-	registerIntegrationUser(t, ctx, pool, "rotation@example.com")
+	registerVerifiedIntegrationUser(t, ctx, pool, "rotation@example.com")
 	authService, _ := postgresAuthenticationService(t, pool)
 	login, err := authService.Login(ctx, services.LoginCommand{Email: "rotation@example.com", Password: integrationPassword})
 	if err != nil {
@@ -109,7 +139,7 @@ func testPostgresRefreshRotation(t *testing.T) {
 func testPostgresLogout(t *testing.T) {
 	ctx := context.Background()
 	pool := migratedRegistrationTestPool(t, ctx)
-	registerIntegrationUser(t, ctx, pool, "logout@example.com")
+	registerVerifiedIntegrationUser(t, ctx, pool, "logout@example.com")
 	authService, _ := postgresAuthenticationService(t, pool)
 	login, err := authService.Login(ctx, services.LoginCommand{Email: "logout@example.com", Password: integrationPassword})
 	if err != nil {
@@ -127,8 +157,8 @@ func testPostgresLogout(t *testing.T) {
 func testPostgresBusinessAuthorization(t *testing.T) {
 	ctx := context.Background()
 	pool := migratedRegistrationTestPool(t, ctx)
-	first := registerIntegrationUser(t, ctx, pool, "first@example.com")
-	second := registerIntegrationUser(t, ctx, pool, "second@example.com")
+	first := registerVerifiedIntegrationUser(t, ctx, pool, "first@example.com")
+	second := registerVerifiedIntegrationUser(t, ctx, pool, "second@example.com")
 	authorizer := businessauthorization.NewService(NewAuthenticationRepository(pool))
 	principal := authmodels.Principal{UserID: first.User.ID}
 	if _, err := authorizer.Authorize(ctx, principal, first.Business.ID); err != nil {
@@ -142,7 +172,7 @@ func testPostgresBusinessAuthorization(t *testing.T) {
 func testPostgresConcurrentRefresh(t *testing.T) {
 	ctx := context.Background()
 	pool := migratedRegistrationTestPool(t, ctx)
-	registerIntegrationUser(t, ctx, pool, "refresh-concurrency@example.com")
+	registerVerifiedIntegrationUser(t, ctx, pool, "refresh-concurrency@example.com")
 	authService, _ := postgresAuthenticationService(t, pool)
 	login, err := authService.Login(ctx, services.LoginCommand{Email: "refresh-concurrency@example.com", Password: integrationPassword})
 	if err != nil {
@@ -181,6 +211,17 @@ func testPostgresConcurrentRefresh(t *testing.T) {
 	if active != 1 {
 		t.Fatalf("active refresh sessions = %d, want 1", active)
 	}
+}
+
+func registerVerifiedIntegrationUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool, email string) *authmodels.Registration {
+	t.Helper()
+	registration := registerIntegrationUser(t, ctx, pool, email)
+	verificationID, _ := loadVerification(t, ctx, pool, registration.User.ID)
+	if err := emailverification.NewRepository(pool).Verify(ctx, verificationID, time.Now().UTC()); err != nil {
+		t.Fatalf("activate integration user: %v", err)
+	}
+	registration.User.Status = authmodels.UserStatusActive
+	return registration
 }
 
 func registerIntegrationUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool, email string) *authmodels.Registration {

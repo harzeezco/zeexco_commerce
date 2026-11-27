@@ -12,8 +12,24 @@ Configuration is read from environment variables. The API defaults to the
 `development` environment and port `8080`. `DATABASE_URL`,
 `WHATSAPP_WEBHOOK_VERIFY_TOKEN`, and the Meta Developer app's
 `META_APP_SECRET` are optional as a pair. Configure both to enable WhatsApp
-webhook routes; leave both unset to run channel-independent browser
-registration without Meta configuration.
+webhook routes. Direct browser signup now requires the Cloud API OTP template
+and HMAC configuration documented below; it cannot create an unverified account.
+
+## WhatsApp-first merchant registration
+
+WhatsApp is the primary merchant identity. New browser and native WhatsApp Flow
+signups share one ACTIVE account/business/OWNER membership transaction. Email is
+optional contact information; no password or email verification is required.
+Direct web signup uses an approved WhatsApp AUTHENTICATION template OTP. A trusted
+WhatsApp onboarding invitation can supply the sender identity without another OTP.
+
+Configure the `WHATSAPP_OTP_*` variables in `.env.example` before starting the API.
+No OTP template or real secret is bundled. Provision the approved template in Meta.
+Read [the registration flow, API examples, security decisions and legacy compatibility](docs/flows/whatsapp-first-registration.md).
+Existing email/password login and pending email activation remain for legacy users.
+Browser signup automatically issues HttpOnly access and refresh cookies after the
+account and refresh session commit together. Returning-user WhatsApp OTP login,
+first-product creation and WhatsApp coexistence remain subsequent work.
 
 ## Database migrations
 
@@ -108,68 +124,39 @@ identifier should be a separate field rather than a replacement primary key.
 
 ## Register a merchant business
 
-`POST /api/v1/auth/register` atomically creates a `PENDING` user, active
-business, `OWNER` membership, email-verification record, and durable email
-delivery job. Email is normalized to lowercase, uniqueness is enforced by
-PostgreSQL, and passwords are stored only as bcrypt hashes. The account cannot
-log in until the email address is verified.
+Use `POST /api/v1/auth/whatsapp-otp/request` with an international WhatsApp number,
+then `POST /api/v1/auth/whatsapp-otp/verify` with the challenge ID and received code.
+The code is delivered with the configured approved AUTHENTICATION template, never
+free-form text. Verification returns a short-lived `registration_challenge_token`.
 
-Passwords must contain a letter (uppercase or lowercase), a number, and a
-symbol. Spaces do not count as symbols. Passwords must be at least 8 characters
-and no more than 72 UTF-8 bytes, and are preserved exactly as entered.
+Submit that proof to `POST /api/v1/auth/register`:
 
 ```json
 {
+  "registration_challenge_token": "<server-issued-proof>",
   "first_name": "Ada",
   "last_name": "Lovelace",
   "business_name": "Analytical Commerce",
-  "email": "ada@example.com",
-  "password": "correct horse battery staple1!"
+  "email": null
 }
 ```
 
-The `202 Accepted` response returns only a status code and message, without
-user details, business details, or onboarding metadata:
+A merchant arriving through the trusted WhatsApp invitation sends the original
+`onboarding_token` instead of a challenge proof and does not need another OTP.
+Both routes create an ACTIVE user, ACTIVE business, OWNER membership and trusted
+WhatsApp identity atomically. HTTP 201 returns user/business and
+`next_step: ADD_FIRST_PRODUCT`. Email is optional; no password, verification
+email job is created. Browser JSON registration establishes a logged-in session
+using the same HttpOnly cookies as login. Send credentialed requests from the
+configured frontend Origin, then load `GET /api/v1/auth/session`.
 
-```json
-{
-  "status_code": 202,
-  "message": "Registration successful. Please check your email to activate your account."
-}
-```
-
-A database-backed worker sends the activation
-message through Resend from the configured security sender outside the request
-path. Failed and interrupted jobs are retried with exponential backoff; Resend
-receives a stable idempotency key so retries do not intentionally duplicate
-mail.
-
-New activation links expire after 10 minutes by default
-(`EMAIL_VERIFICATION_TTL=10m`). The email displays the actual remaining lifetime
-in minutes. An explicit environment setting overrides the default; changing
-this setting does not change links that were already issued.
-
-The activation page reads the signed `token` query parameter and sends
-`{"token":"..."}` to `POST /api/v1/auth/verify-email`. A valid, unexpired,
-single-use token atomically changes the user to `ACTIVE` and queues one welcome
-email. The same worker sends that welcome email from the lifecycle sender; a
-temporary Resend failure cannot roll back activation. The frontend can then
-redirect to login. Registration does not create a WhatsApp identity or
-auto-login. The authoritative local contract is `docs/api/openapi.yaml`.
-
-Email delivery requires `RESEND_API_KEY`,
-`RESEND_SECURITY_FROM_EMAIL` (for example,
-`Zeexco <no-reply@zeexco.com>`), and `RESEND_LIFECYCLE_FROM_EMAIL` (for
-example, `Zeexco <hello@zeexco.com>`). The API also requires
-`EMAIL_VERIFICATION_FRONTEND_URL` and
-`EMAIL_VERIFICATION_HMAC_SECRET_BASE64`. These values belong only in the Go API
-environment; never expose the Resend key or HMAC secret to the Next.js
-frontend.
-
-If a merchant submits valid credentials while the account is still `PENDING`,
-login returns `403 EMAIL_VERIFICATION_REQUIRED` and durably queues or renews the
-verification email. No authentication session is created. Incorrect passwords
-continue to return the generic invalid-credentials response.
+The existing email-verification subsystem is retained for legacy PENDING
+accounts. Its worker still sends activation/welcome emails through Resend.
+Existing signed activation tokens can be submitted to `/api/v1/auth/verify-email`.
+A valid password login for a legacy PENDING user still returns
+`403 EMAIL_VERIFICATION_REQUIRED` and requests verification redelivery. This is
+not part of new merchant signup. Keep the legacy email worker configuration
+while these accounts/jobs exist. The API contract is `docs/api/openapi.yaml`.
 
 ## Background workers
 
@@ -180,37 +167,19 @@ traffic and durably records email and WhatsApp webhook work in PostgreSQL;
 does not terminate the API process. PostgreSQL leases and idempotency keys allow
 unfinished work to be reclaimed after restart.
 
-WhatsApp browser fallback registration uses the same credential validation and
-pending-account creation as web signup. The frontend preserves the `token`
-from `/register?token=...` and sends it as `onboarding_token` with first name,
-last name, business name, required email, and password to
-`POST /api/v1/auth/register` or `POST /api/v1/whatsapp/onboarding/register`.
-Both return HTTP 202 with only status and activation instructions. The session
-is reserved as `EMAIL_VERIFICATION_PENDING`; WhatsApp identity linking waits
-for successful email verification. Existing email addresses are rejected rather
-than silently merged with a WhatsApp sender.
+WhatsApp-originated browser signup and native Flow use the shared merchant
+account transaction described in [WhatsApp-first registration](docs/flows/whatsapp-first-registration.md).
+Keep `WHATSAPP_MERCHANT_REGISTRATION_FLOW_ID` blank while native Flow publication
+is unavailable. The trusted invitation token is the only identity input to the
+browser form; do not submit a sender ID or number with the profile.
 
-After verification, WhatsApp-originated registration returns HTTP 200 with
-`next_step: "CONTINUE_IN_WHATSAPP"` and a server-configured `redirect_url`.
-The frontend shows a Continue in WhatsApp button using that URL. The public
-development test sender is `+1 (555) 189-2941`; configure
-`WHATSAPP_ONBOARDING_RETURN_URL=https://wa.me/15551892941` (not the Graph phone
-number ID). The backend adds `?text=Continue`; the user must press Send.
-That new inbound message resolves the newly linked identity and triggers the
-existing deterministic Create first product invitation. Activation itself does
-not send a WhatsApp message or automatically sign in to the browser.
-Ordinary web activation still returns HTTP 204. When no public WhatsApp return
-number is configured, the WhatsApp activation response omits `redirect_url`
-and the frontend should instruct the user to return to the chat manually.
+Existing EMAIL_VERIFICATION_PENDING sessions retain their old activation path.
+After activation, a configured `wa.me` continuation link pre-fills Continue; the
+merchant must tap Send. New signups have no email-activation step.
 
-The unpublished native WhatsApp Flow remains a separate passwordless adapter.
-Keep `WHATSAPP_MERCHANT_REGISTRATION_FLOW_ID` blank while using the browser
-fallback. See `docs/flows/whatsapp-browser-registration.md` for frontend details.
-
-Future WhatsApp passwordless login should exchange a separate short-lived,
-single-use credential for the existing refresh session and Ed25519 access JWT.
-It must resolve to the same canonical user UUID and `Principal{UserID}`; access
-JWTs must never be placed directly in WhatsApp CTA URLs.
+Future WhatsApp OTP login must exchange a separate purpose-bound proof for the
+existing refresh session and Ed25519 access JWT. It must resolve the same
+canonical user UUID; registration proofs are not access tokens.
 
 ## Browser authentication
 
@@ -249,9 +218,28 @@ Login, refresh, logout, and unsafe cookie-authenticated requests require an
 `Origin` exactly matching `PUBLIC_FRONTEND_BASE_URL`. Browsers send this header;
 API tools must supply it explicitly. Bearer headers remain supported for
 non-browser clients, but an access cookie takes precedence when present.
-Registration still creates a pending account and returns only status and
-activation instructions; it does not issue authentication cookies before email
-verification. After verification, log in to create the session.
+
+When Compose publishes the API as `8002:8080`, requests go to
+`http://localhost:8002`, but the allowed origin is still the frontend's origin.
+For a frontend served at `http://localhost:3000`, set
+`PUBLIC_FRONTEND_BASE_URL=http://localhost:3000` in `zico_infra/.env` and send
+`Origin: http://localhost:3000` in Postman. Scheme, hostname, and port must match;
+do not append a slash or substitute the API URL. A missing Origin on login
+returns JSON `CSRF_ORIGIN_REJECTED`; a nonempty mismatched Origin is rejected
+earlier by CORS with plain-text `Forbidden`. Neither response comes from the
+login controller. Invalid credentials with the correct Origin return JSON
+`INVALID_CREDENTIALS` (401).
+
+Compose uses its `.env` for interpolation; it does not load `zico_core/.env`
+into the API automatically. After editing infrastructure environment values,
+run `docker compose up -d --no-deps --force-recreate api` from `zico_infra`.
+A restart alone retains the old container environment. This requires no
+PostgreSQL restart or volume changes.
+
+New browser registration creates an ACTIVE account and issues authentication
+cookies after proof consumption and refresh-session persistence commit. Load the
+session endpoint to initialize frontend authorization. Legacy PENDING accounts
+still require email activation before password login.
 
 Both cookies default to `Secure`, `HttpOnly`, and `SameSite=Lax`. The existing
 `AUTH_REFRESH_COOKIE_DOMAIN`, `AUTH_REFRESH_COOKIE_SECURE`, and
@@ -382,10 +370,10 @@ headers, and raw provider payloads are never stored.
 Identity resolution is separate from message storage. The domain API resolves
 `provider + provider_user_id`; its current WhatsApp adapter reads the existing
 `whatsapp_identities` link table. An unknown sender remains an unregistered
-channel contact: the message is stored, but no `users`, businesses, identities,
-sessions, or registration records are created. Web/App registration does not
-require a messaging identity, and another provider adapter can be added later
-without changing callers of the identity resolver.
+channel contact until onboarding: its inbound message and trusted invitation
+session are stored, but no account/business/identity is created automatically.
+New browser registration requires verified WhatsApp ownership or a trusted
+onboarding token.
 
 Message receipt and processing completion are intentionally separate. A new
 row starts as `RECEIVED`. Identity resolution runs while the row is locked in a
@@ -405,7 +393,7 @@ inside a dedicated test database. It refuses database names that do not contain
 ```powershell
 docker compose --profile integration up -d postgres-test
 $env:TEST_DATABASE_URL = "postgres://zeexco_test:local_test_password@localhost:5434/zeexco_test?sslmode=disable"
-go test -count=1 -tags=integration ./internal/features/authentication/repositories ./internal/features/whatsapp/repositories ./internal/features/whatsapp/onboarding
+go test -count=1 -tags=integration ./...
 docker compose --profile integration stop postgres-test
 Remove-Item Env:TEST_DATABASE_URL -ErrorAction SilentlyContinue
 ```
@@ -452,9 +440,10 @@ $env:WHATSAPP_MERCHANT_REGISTRATION_FLOW_ID = "<published-meta-flow-id>"
 ```
 
 The Flow JSON source is
-`docs/flows/merchant-registration.flow.json`. It contains one minimal
+`docs/flows/merchant-registration.flow.json`. It contains a
 `REGISTRATION` screen with required first name, last name, and business name,
-optional email, and a `data_exchange` footer. Upload this asset to the Meta Flow
+optional email, and a `data_exchange` footer, plus the terminal `SUCCESS` screen
+returned by the backend. Upload this asset to the Meta Flow
 that owns the configured ID and keep its endpoint set to
 `POST /api/v1/whatsapp/flows`. The Flow ID is environment-specific and must not
 be hardcoded. Leave it blank to force browser fallback.
@@ -462,7 +451,7 @@ be hardcoded. Leave it blank to force browser fallback.
 The public frontend base URL must be an absolute HTTPS URL, or HTTP localhost
 for development. The frontend origin is also the exact CORS allow-origin. Leaving it unset disables
 onboarding while preserving browser auth and inbound webhook processing. The
-API automatically applies migrations through `000009`
+API automatically applies migrations through `000015`
 on startup. To apply it explicitly:
 
 ```powershell

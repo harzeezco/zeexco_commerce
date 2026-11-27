@@ -52,7 +52,7 @@ func TestPostgresOnboardingAtomicBoundary(t *testing.T) {
 	assertCount(t, ctx, pool, "businesses", 1)
 	assertCount(t, ctx, pool, "business_memberships", 1)
 	assertCount(t, ctx, pool, "whatsapp_identities", 1)
-	assertCount(t, ctx, pool, "audit_events", 5)
+	assertCount(t, ctx, pool, "audit_events", 6)
 	var storedEmail, storedPassword *string
 	if err := pool.QueryRow(ctx, `SELECT email, password_hash FROM users WHERE id = $1`, completion.Registration.User.ID).Scan(&storedEmail, &storedPassword); err != nil {
 		t.Fatal(err)
@@ -61,7 +61,7 @@ func TestPostgresOnboardingAtomicBoundary(t *testing.T) {
 		t.Fatalf("WhatsApp-only credentials email=%v password_hash=%v, want NULL/NULL", storedEmail, storedPassword)
 	}
 	var auditsWithSession int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE metadata ? 'onboarding_session_id'`).Scan(&auditsWithSession); err != nil || auditsWithSession != 5 {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE metadata ? 'onboarding_session_id'`).Scan(&auditsWithSession); err != nil || auditsWithSession != 6 {
 		t.Fatalf("audits with session metadata=%d error=%v", auditsWithSession, err)
 	}
 	var role, resolvedUser string
@@ -142,6 +142,13 @@ func TestPostgresSimultaneousCompletionHasOneWinner(t *testing.T) {
 func TestPostgresIdentityConflictDoesNotReassignOrPartiallyRegister(t *testing.T) {
 	ctx := context.Background()
 	pool := onboardingTestPool(t, ctx)
+	repository := NewRepository(pool)
+	_, digest, _ := NewToken()
+	now := time.Now().UTC()
+	if _, err := repository.PrepareWelcome(ctx, "wa-conflict", "phone-id", digest, now, now.Add(time.Hour), now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// The identity becomes registered after the invitation was issued.
 	var existingUserID string
 	if err := pool.QueryRow(ctx, `
 		INSERT INTO users(first_name,last_name,email,password_hash,status)
@@ -154,12 +161,6 @@ func TestPostgresIdentityConflictDoesNotReassignOrPartiallyRegister(t *testing.T
 		INSERT INTO whatsapp_identities(user_id,provider,provider_user_id)
 		VALUES ($1,'META_WHATSAPP','wa-conflict')
 	`, existingUserID); err != nil {
-		t.Fatal(err)
-	}
-	repository := NewRepository(pool)
-	_, digest, _ := NewToken()
-	now := time.Now().UTC()
-	if _, err := repository.PrepareWelcome(ctx, "wa-conflict", "phone-id", digest, now, now.Add(time.Hour), now.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := repository.Complete(ctx, digest, integrationInput("new-owner@example.com"), now.Add(time.Minute)); !errors.Is(err, ErrIdentityConflict) {
@@ -178,6 +179,71 @@ func TestPostgresIdentityConflictDoesNotReassignOrPartiallyRegister(t *testing.T
 	}
 	if linkedUserID != existingUserID || state != StatusRegistrationPending {
 		t.Fatalf("linked user=%q state=%q", linkedUserID, state)
+	}
+}
+
+func TestPostgresStaleUnknownSenderCannotRestartCompletedOnboarding(t *testing.T) {
+	ctx := context.Background()
+	pool := onboardingTestPool(t, ctx)
+	repository := NewRepository(pool)
+	_, digest, _ := NewToken()
+	now := time.Now().UTC()
+	if _, err := repository.PrepareWelcome(ctx, "registered-during-processing", "phone-id", digest, now, now.Add(time.Hour), now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.Complete(ctx, digest, integrationInput(""), now); err != nil {
+		t.Fatal(err)
+	}
+	// An earlier message's identity resolution said "unknown". Its delayed
+	// welcome preparation must recheck the now-committed identity.
+	_, replacementDigest, _ := NewToken()
+	prepared, err := repository.PrepareWelcome(ctx, "registered-during-processing", "phone-id", replacementDigest, now, now.Add(time.Hour), now.Add(-time.Minute))
+	if err != nil || prepared.Send {
+		t.Fatalf("registered sender invited again: send=%v err=%v", prepared.Send, err)
+	}
+	assertCount(t, ctx, pool, "whatsapp_onboarding_sessions", 1)
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM whatsapp_onboarding_sessions`).Scan(&status); err != nil || status != StatusFirstProductPending {
+		t.Fatalf("completed onboarding changed: status=%s err=%v", status, err)
+	}
+}
+
+func TestPostgresOldWelcomeDeliveryCannotOverwriteRotatedInvitation(t *testing.T) {
+	ctx := context.Background()
+	pool := onboardingTestPool(t, ctx)
+	repository := NewRepository(pool)
+	_, oldHash, _ := NewToken()
+	now := time.Now().UTC()
+	first, err := repository.PrepareWelcome(ctx, "slow-welcome", "phone-id", oldHash, now, now.Add(time.Hour), now.Add(-time.Minute))
+	if err != nil || !first.Send {
+		t.Fatalf("first invitation: send=%v err=%v", first.Send, err)
+	}
+	_, newHash, _ := NewToken()
+	retryAt := now.Add(2 * time.Minute)
+	retry, err := repository.PrepareWelcome(ctx, "slow-welcome", "phone-id", newHash, retryAt, retryAt.Add(time.Hour), retryAt.Add(-time.Minute))
+	if err != nil || !retry.Send || retry.Session.ID != first.Session.ID {
+		t.Fatalf("retry invitation=%#v err=%v", retry, err)
+	}
+	// The original sender returns late. Neither success nor failure may alter
+	// the newer delivery claim, which carries a different invitation token.
+	if err := repository.MarkWelcomeSent(ctx, first.Session.ID, oldHash, retryAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.ReleaseWelcomeClaim(ctx, first.Session.ID, oldHash); err != nil {
+		t.Fatal(err)
+	}
+	var sent, claimed *time.Time
+	if err := pool.QueryRow(ctx, `SELECT welcome_sent_at,welcome_delivery_started_at FROM whatsapp_onboarding_sessions WHERE id=$1`, first.Session.ID).Scan(&sent, &claimed); err != nil || sent != nil || claimed == nil || !claimed.Equal(retryAt.Truncate(time.Microsecond)) {
+		t.Fatalf("new claim overwritten: sent=%v claimed=%v err=%v", sent, claimed, err)
+	}
+	if _, err := repository.Complete(ctx, oldHash, integrationInput(""), retryAt); !errors.Is(err, ErrInvalidSession) {
+		t.Fatalf("rotated token accepted: %v", err)
+	}
+	if err := repository.MarkWelcomeSent(ctx, retry.Session.ID, newHash, retryAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT welcome_sent_at,welcome_delivery_started_at FROM whatsapp_onboarding_sessions WHERE id=$1`, first.Session.ID).Scan(&sent, &claimed); err != nil || sent == nil || claimed != nil {
+		t.Fatalf("current delivery not completed: sent=%v claimed=%v err=%v", sent, claimed, err)
 	}
 }
 

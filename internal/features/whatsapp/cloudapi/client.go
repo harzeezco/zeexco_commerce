@@ -55,6 +55,12 @@ type Client struct {
 
 type SendMessageResult struct {
 	MessageID string
+	Contacts  []RecipientIdentity
+}
+
+type RecipientIdentity struct {
+	Input      string `json:"input"`
+	WhatsAppID string `json:"wa_id"`
 }
 
 type ProviderError struct {
@@ -167,6 +173,7 @@ type sendInteractiveReply struct {
 }
 
 type sendMessageResponse struct {
+	Contacts []RecipientIdentity `json:"contacts"`
 	Messages []struct {
 		ID string `json:"id"`
 	} `json:"messages"`
@@ -409,6 +416,13 @@ func (c *Client) sendPayload(ctx context.Context, payload any, operation string)
 			responseBody,
 			append(payloadSensitiveValues(encodedPayload), c.accessToken)...,
 		)
+		// Authentication responses may echo secrets in any provider-controlled
+		// field, including type and trace IDs. Log only numeric diagnostics here.
+		if operation == "send_authentication_template" {
+			c.logger.Printf("whatsapp outbound operation=%s outcome=provider_error http_status=%d provider_code=%d provider_subcode=%d",
+				operation, providerError.StatusCode, providerError.Code, providerError.Subcode)
+			return SendMessageResult{}, providerError
+		}
 		c.logger.Printf(
 			"whatsapp outbound operation=%s outcome=provider_error http_status=%d provider_code=%d provider_subcode=%d provider_type=%q provider_message=%q provider_details=%q provider_trace_id=%q", operation,
 			providerError.StatusCode,
@@ -437,7 +451,7 @@ func (c *Client) sendPayload(ctx context.Context, payload any, operation string)
 		"whatsapp outbound operation=%s outcome=success http_status=%d", operation,
 		response.StatusCode,
 	)
-	return SendMessageResult{MessageID: decodedResponse.Messages[0].ID}, nil
+	return SendMessageResult{MessageID: decodedResponse.Messages[0].ID, Contacts: decodedResponse.Contacts}, nil
 }
 
 func decodeProviderError(statusCode int, body []byte, sensitiveValues ...string) *ProviderError {
@@ -447,11 +461,11 @@ func decodeProviderError(statusCode int, body []byte, sensitiveValues ...string)
 	if err := json.Unmarshal(body, &decoded); err == nil {
 		providerError.Code = decoded.Error.Code
 		providerError.Subcode = decoded.Error.ErrorSubcode
-		providerError.Type = sanitizeProviderErrorType(decoded.Error.Type)
+		providerError.Type = sanitizeProviderErrorType(sanitizeProviderDiagnostic(decoded.Error.Type, sensitiveValues))
 		providerError.Message = sanitizeProviderDiagnostic(decoded.Error.Message, sensitiveValues)
 		providerError.Details = sanitizeProviderDiagnostic(decoded.Error.ErrorData.Details, sensitiveValues)
-		providerError.MessagingProduct = sanitizeProviderErrorType(decoded.Error.ErrorData.MessagingProduct)
-		providerError.TraceID = sanitizeProviderIdentifier(decoded.Error.FBTraceID, 128)
+		providerError.MessagingProduct = sanitizeProviderErrorType(sanitizeProviderDiagnostic(decoded.Error.ErrorData.MessagingProduct, sensitiveValues))
+		providerError.TraceID = sanitizeProviderIdentifier(sanitizeProviderDiagnostic(decoded.Error.FBTraceID, sensitiveValues), 128)
 	}
 
 	return providerError
@@ -501,6 +515,13 @@ func collectPayloadStrings(value any, values *[]string) {
 			return
 		}
 		*values = append(*values, typed)
+		// A provider may echo only a URL's invitation token, without its host or
+		// path. Redact query values independently as well as the complete URL.
+		if parsed, err := url.Parse(typed); err == nil && parsed.IsAbs() {
+			for _, queryValues := range parsed.Query() {
+				*values = append(*values, queryValues...)
+			}
+		}
 	case []any:
 		for _, item := range typed {
 			collectPayloadStrings(item, values)

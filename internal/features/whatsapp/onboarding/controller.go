@@ -100,18 +100,18 @@ func (c *Controller) RegisterAPI(w http.ResponseWriter, r *http.Request) {
 		writeAPIFieldError(w, http.StatusBadRequest, "ONBOARDING_TOKEN_REQUIRED", "An onboarding token is required.", "onboarding_token")
 		return
 	}
-	_, err := c.registrar.Register(r.Context(), authservices.RegisterCommand{
+	registration, err := c.registrar.Register(r.Context(), authservices.RegisterCommand{
 		FirstName: request.FirstName, LastName: request.LastName,
 		BusinessName: request.BusinessName, Email: request.Email,
-		Password: request.Password, OnboardingToken: request.OnboardingToken,
+		OnboardingToken: request.OnboardingToken,
 	})
 	if err != nil {
 		c.writeRegistrationError(w, err)
 		return
 	}
-	writeAPIJSON(w, http.StatusAccepted, authschemas.RegisterResponse{
-		StatusCode: http.StatusAccepted,
-		Message:    "Registration successful. Please check your email to activate your account.",
+	writeAPIJSON(w, http.StatusCreated, authschemas.WhatsAppRegisterResponse{
+		User:     authschemas.RegisteredUser{ID: registration.User.ID, FirstName: registration.User.FirstName, LastName: registration.User.LastName, Email: registration.User.Email, Status: string(registration.User.Status)},
+		Business: authschemas.RegisteredBusiness{ID: registration.Business.ID, Name: registration.Business.Name, Status: string(registration.Business.Status)}, NextStep: "ADD_FIRST_PRODUCT",
 	})
 }
 
@@ -203,8 +203,8 @@ func (c *Controller) Submit(w http.ResponseWriter, r *http.Request) {
 	}
 	_, err := c.registrar.Register(r.Context(), authservices.RegisterCommand{
 		FirstName: data.FirstName, LastName: data.LastName, Email: data.Email,
-		BusinessName: data.BusinessName,
-		Password:     r.PostForm.Get("password"), OnboardingToken: data.Token,
+		BusinessName:    data.BusinessName,
+		OnboardingToken: data.Token,
 	})
 	if err != nil {
 		var validationError *ValidationError
@@ -229,7 +229,7 @@ func (c *Controller) Submit(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	renderVerificationPending(w)
+	renderSuccess(w, c.service.ReturnURL())
 }
 
 func renderVerificationPending(w http.ResponseWriter) {
@@ -275,13 +275,12 @@ func renderExpired(w http.ResponseWriter) {
 var registrationPage = template.Must(template.New("registration").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Get started with Zeexco</title><style>` + pageStyles + `</style></head>
-<body><main><h1>Set up your Zico account</h1><p>This setup link identifies your WhatsApp conversation. Enter your details and verify your email before continuing.</p>
+<body><main><h1>Set up your Zico account</h1><p>This setup link identifies your WhatsApp conversation. Enter your details to create your account. Email is optional.</p>
 {{if .Error}}<div class="error" role="alert">{{.Error}}</div>{{end}}
 <form method="post" action="/get-started"><input type="hidden" name="token" value="{{.Token}}">
 <label>First name<input required maxlength="100" autocomplete="given-name" name="first_name" value="{{.FirstName}}"></label>
 <label>Last name<input required maxlength="100" autocomplete="family-name" name="last_name" value="{{.LastName}}"></label>
-<label>Email<input required maxlength="255" type="email" autocomplete="email" name="email" value="{{.Email}}"></label>
-<label>Password<input required minlength="8" type="password" autocomplete="new-password" name="password"></label><p>Use at least 8 characters with a letter, number, and symbol.</p>
+<label>Email (optional)<input maxlength="255" type="email" autocomplete="email" name="email" value="{{.Email}}"></label>
 <label>Business name<input required maxlength="200" autocomplete="organization" name="business_name" value="{{.BusinessName}}"></label>
 <button type="submit">Complete setup</button></form></main></body></html>`))
 

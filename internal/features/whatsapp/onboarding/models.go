@@ -4,6 +4,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/harzeezco/zeexco_commerce/internal/features/authentication/merchantaccount"
 	authmodels "github.com/harzeezco/zeexco_commerce/internal/features/authentication/models"
 )
 
@@ -23,7 +24,7 @@ var (
 	ErrMalformedToken   = errors.New("onboarding token is malformed")
 	ErrSessionExpired   = errors.New("onboarding session has expired")
 	ErrSessionConsumed  = errors.New("onboarding session has already been completed")
-	ErrIdentityConflict = errors.New("WhatsApp identity is already linked")
+	ErrIdentityConflict = merchantaccount.ErrIdentityConflict
 )
 
 type Session struct {

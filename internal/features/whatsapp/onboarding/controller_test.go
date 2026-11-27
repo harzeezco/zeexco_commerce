@@ -68,7 +68,7 @@ func TestValidateAPIMapsStableTokenErrors(t *testing.T) {
 	}
 }
 
-func TestRegisterAPIRequiresTokenAndForwardsBrowserCredentials(t *testing.T) {
+func TestRegisterAPIRequiresTokenAndForwardsPasswordlessProfile(t *testing.T) {
 	service := &fakeWebService{}
 	controller := NewController(service, service)
 
@@ -85,9 +85,9 @@ func TestRegisterAPIRequiresTokenAndForwardsBrowserCredentials(t *testing.T) {
 	controller.RegisterAPI(success, httptest.NewRequest(http.MethodPost,
 		"/api/v1/whatsapp/onboarding/register", strings.NewReader(`{
 			"first_name":"Ada","last_name":"Lovelace","business_name":"Commerce",
-			"onboarding_token":"opaque-token","email":"ada@example.com","password":"validpass1!"
+			"onboarding_token":"opaque-token","email":"ada@example.com"
 		}`)))
-	if success.Code != http.StatusAccepted || service.completeToken != "opaque-token" || service.browserCommand.Email != "ada@example.com" || service.browserCommand.Password != "validpass1!" {
+	if success.Code != http.StatusCreated || service.completeToken != "opaque-token" || service.browserCommand.Email != "ada@example.com" || service.browserCommand.Password != "" {
 		t.Fatalf("status=%d token=%q command=%#v body=%s", success.Code, service.completeToken, service.completeCommand, success.Body.String())
 	}
 
@@ -110,7 +110,7 @@ func TestRegistrationPageAndSafeErrors(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	controller.Page(recorder, httptest.NewRequest(http.MethodGet, "/get-started?t="+url.QueryEscape(raw), nil))
 	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `name="business_name"`) ||
-		strings.Contains(recorder.Body.String(), `name="phone"`) || !strings.Contains(recorder.Body.String(), `name="password"`) {
+		strings.Contains(recorder.Body.String(), `name="phone"`) || strings.Contains(recorder.Body.String(), `name="password"`) {
 		t.Fatalf("unexpected registration page status=%d", recorder.Code)
 	}
 	if recorder.Header().Get("Cache-Control") != "no-store" {

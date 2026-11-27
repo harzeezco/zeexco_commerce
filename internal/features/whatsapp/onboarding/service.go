@@ -5,12 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/mail"
 	"net/url"
 	"strings"
 	"time"
-	"unicode/utf8"
 
+	"github.com/harzeezco/zeexco_commerce/internal/features/authentication/merchantaccount"
 	"github.com/harzeezco/zeexco_commerce/internal/features/authentication/models"
 	"github.com/harzeezco/zeexco_commerce/internal/features/identity"
 	whatsappmodels "github.com/harzeezco/zeexco_commerce/internal/features/whatsapp/models"
@@ -25,8 +24,8 @@ const (
 
 type SessionRepository interface {
 	PrepareWelcome(context.Context, string, string, []byte, time.Time, time.Time, time.Time) (WelcomePreparation, error)
-	MarkWelcomeSent(context.Context, string, time.Time) error
-	ReleaseWelcomeClaim(context.Context, string) error
+	MarkWelcomeSent(context.Context, string, []byte, time.Time) error
+	ReleaseWelcomeClaim(context.Context, string, []byte) error
 	FindByToken(context.Context, []byte) (Session, error)
 	Complete(context.Context, []byte, models.RegistrationInput, time.Time) (Completion, error)
 	ClaimCompletionForUser(context.Context, string, time.Time, time.Time) (Session, bool, error)
@@ -174,7 +173,7 @@ func (s *Service) startOrRetryWelcome(ctx context.Context, providerUserID, busin
 			ctx, providerUserID, welcomeMessage, "Get started",
 			s.merchantRegistrationFlowID, rawToken,
 		); err == nil {
-			if err := s.repository.MarkWelcomeSent(ctx, preparation.Session.ID, s.now().UTC()); err != nil {
+			if err := s.repository.MarkWelcomeSent(ctx, preparation.Session.ID, tokenHash, s.now().UTC()); err != nil {
 				return err
 			}
 			return nil
@@ -183,10 +182,10 @@ func (s *Service) startOrRetryWelcome(ctx context.Context, providerUserID, busin
 	}
 	onboardingURL := s.publicBaseURL + "/register?token=" + url.QueryEscape(rawToken)
 	if err := s.sender.SendCTAURLMessage(ctx, providerUserID, welcomeMessage, "Get started", onboardingURL); err != nil {
-		_ = s.repository.ReleaseWelcomeClaim(context.Background(), preparation.Session.ID)
+		_ = s.repository.ReleaseWelcomeClaim(context.Background(), preparation.Session.ID, tokenHash)
 		return &outboundDeliveryError{err: err}
 	}
-	if err := s.repository.MarkWelcomeSent(ctx, preparation.Session.ID, s.now().UTC()); err != nil {
+	if err := s.repository.MarkWelcomeSent(ctx, preparation.Session.ID, tokenHash, s.now().UTC()); err != nil {
 		return err
 	}
 	return nil
@@ -214,10 +213,11 @@ func (s *Service) Validate(ctx context.Context, rawToken string) (Session, error
 }
 
 type RegisterCommand struct {
-	FirstName    string
-	LastName     string
-	BusinessName string
-	Email        string
+	RefreshSession *models.RegistrationSession
+	FirstName      string
+	LastName       string
+	BusinessName   string
+	Email          string
 }
 
 func (s *Service) Complete(ctx context.Context, rawToken string, command RegisterCommand) (Completion, error) {
@@ -248,50 +248,14 @@ func (s *Service) Register(ctx context.Context, rawToken string, command Registe
 }
 
 func prepareRegistration(command RegisterCommand) (models.RegistrationInput, error) {
-	command.FirstName = strings.Join(strings.Fields(command.FirstName), " ")
-	command.LastName = strings.Join(strings.Fields(command.LastName), " ")
-	command.BusinessName = strings.Join(strings.Fields(command.BusinessName), " ")
-	command.Email = strings.ToLower(strings.TrimSpace(command.Email))
-	if command.FirstName == "" {
-		return models.RegistrationInput{}, validationError("first_name", "first name is required")
-	}
-	if utf8.RuneCountInString(command.FirstName) > 100 {
-		return models.RegistrationInput{}, validationError("first_name", "first name must be 100 characters or fewer")
-	}
-	if command.LastName == "" {
-		return models.RegistrationInput{}, validationError("last_name", "last name is required")
-	}
-	if utf8.RuneCountInString(command.LastName) > 100 {
-		return models.RegistrationInput{}, validationError("last_name", "last name must be 100 characters or fewer")
-	}
-	if command.BusinessName == "" {
-		return models.RegistrationInput{}, validationError("business_name", "business name is required")
-	}
-	if utf8.RuneCountInString(command.BusinessName) > 200 {
-		return models.RegistrationInput{}, validationError("business_name", "business name must be 200 characters or fewer")
-	}
-	if command.Email != "" {
-		parsed, err := mail.ParseAddress(command.Email)
-		if len(command.Email) > 255 || err != nil || parsed.Address != command.Email {
-			return models.RegistrationInput{}, validationError("email", "email address is invalid")
-		}
-	}
-	return models.RegistrationInput{
-		FirstName: command.FirstName, LastName: command.LastName,
+	return merchantaccount.Normalize(models.RegistrationInput{
+		RefreshSession: command.RefreshSession,
+		FirstName:      command.FirstName, LastName: command.LastName,
 		BusinessName: command.BusinessName, Email: command.Email,
-	}, nil
+	})
 }
 
-type ValidationError struct {
-	Field   string
-	Message string
-}
-
-func (e *ValidationError) Error() string { return e.Message }
-
-func validationError(field, message string) error {
-	return &ValidationError{Field: field, Message: message}
-}
+type ValidationError = merchantaccount.ValidationError
 
 func (s *Service) RetryCompletion(ctx context.Context, userID string) {
 	if err := s.deliverCompletion(ctx, userID); err != nil {

@@ -85,3 +85,15 @@ func TestLoadReadsWhatsAppFlowMode(t *testing.T) {
 		t.Fatalf("WhatsAppFlowMode=%q, want draft", got)
 	}
 }
+
+func TestLoadWhatsAppOTPConfiguration(t *testing.T) {
+	t.Setenv("WHATSAPP_OTP_TEMPLATE_NAME", "merchant_auth")
+	t.Setenv("WHATSAPP_OTP_TEMPLATE_LANGUAGE", "en_GB")
+	t.Setenv("WHATSAPP_OTP_HMAC_SECRET_BASE64", "test-secret-marker")
+	t.Setenv("WHATSAPP_OTP_TTL", "")
+	t.Setenv("WHATSAPP_OTP_MAX_ATTEMPTS", "")
+	cfg := Load()
+	if cfg.WhatsAppOTPTemplateName != "merchant_auth" || cfg.WhatsAppOTPTemplateLanguage != "en_GB" || cfg.WhatsAppOTPHMACSecretBase64 != "test-secret-marker" || cfg.WhatsAppOTPTTL != "5m" || cfg.WhatsAppOTPMaxAttempts != "5" {
+		t.Fatal("OTP configuration not loaded")
+	}
+}

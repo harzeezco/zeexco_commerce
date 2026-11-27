@@ -33,6 +33,11 @@ func TestMigrateEmptyDatabaseToCurrentSchema(t *testing.T) {
 		"000008_create_whatsapp_onboarding_sessions",
 		"000009_create_whatsapp_webhook_events",
 		"000010_allow_active_users_without_password",
+		"000011_create_email_verification_outbox",
+		"000012_generalize_email_delivery_jobs",
+		"000013_allow_verification_email_redelivery",
+		"000014_whatsapp_browser_email_verification",
+		"000015_create_whatsapp_auth_challenges",
 	}
 	if !slices.Equal(report.Applied, wantApplied) || len(report.Baselined) != 0 {
 		t.Fatalf("migration report = %#v", report)
@@ -43,8 +48,8 @@ func TestMigrateEmptyDatabaseToCurrentSchema(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT version, dirty FROM schema_migrations`).Scan(&version, &dirty); err != nil {
 		t.Fatalf("read schema migration version: %v", err)
 	}
-	if version != 10 || dirty {
-		t.Fatalf("tracked migration version=%d dirty=%v, want 10 clean", version, dirty)
+	if version != 15 || dirty {
+		t.Fatalf("tracked migration version=%d dirty=%v, want 15 clean", version, dirty)
 	}
 
 	second, err := Migrate(ctx, pool)
@@ -80,6 +85,11 @@ func TestMigrateLegacyPre000006SchemaWithoutDeletingUsers(t *testing.T) {
 		"000008_create_whatsapp_onboarding_sessions",
 		"000009_create_whatsapp_webhook_events",
 		"000010_allow_active_users_without_password",
+		"000011_create_email_verification_outbox",
+		"000012_generalize_email_delivery_jobs",
+		"000013_allow_verification_email_redelivery",
+		"000014_whatsapp_browser_email_verification",
+		"000015_create_whatsapp_auth_challenges",
 	}
 	if !slices.Equal(report.Baselined, wantBaselined) ||
 		!slices.Equal(report.Applied, wantApplied) ||

@@ -160,17 +160,22 @@ func (c *AuthenticationController) Session(w http.ResponseWriter, r *http.Reques
 }
 
 func (c *AuthenticationController) setSessionCookies(w http.ResponseWriter, result services.AuthenticationResult) {
+	SetSessionCookies(w, result, c.cookie)
+}
+
+// SetSessionCookies shares the browser session policy between login and signup.
+func SetSessionCookies(w http.ResponseWriter, result services.AuthenticationResult, cookie SessionCookieConfig) {
 	http.SetCookie(w, &http.Cookie{
-		Name: c.cookie.AccessName, Value: result.AccessToken, Path: "/",
-		Domain: c.cookie.Domain, MaxAge: int(result.ExpiresIn),
+		Name: cookie.AccessName, Value: result.AccessToken, Path: "/",
+		Domain: cookie.Domain, MaxAge: int(result.ExpiresIn),
 		Expires:  time.Now().UTC().Add(time.Duration(result.ExpiresIn) * time.Second),
-		HttpOnly: true, Secure: c.cookie.Secure, SameSite: c.cookie.SameSite,
+		HttpOnly: true, Secure: cookie.Secure, SameSite: cookie.SameSite,
 	})
 	http.SetCookie(w, &http.Cookie{
-		Name: c.cookie.Name, Value: result.RefreshToken, Path: c.cookie.Path,
-		Domain: c.cookie.Domain, MaxAge: int(c.cookie.Lifetime.Seconds()),
-		Expires:  time.Now().UTC().Add(c.cookie.Lifetime),
-		HttpOnly: true, Secure: c.cookie.Secure, SameSite: c.cookie.SameSite,
+		Name: cookie.Name, Value: result.RefreshToken, Path: cookie.Path,
+		Domain: cookie.Domain, MaxAge: int(cookie.Lifetime.Seconds()),
+		Expires:  time.Now().UTC().Add(cookie.Lifetime),
+		HttpOnly: true, Secure: cookie.Secure, SameSite: cookie.SameSite,
 	})
 }
 

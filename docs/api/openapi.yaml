@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Zeexco Core API
-  version: 0.4.0
+  version: 0.5.0
   description: All responses include an X-Request-ID correlation header. Selected expensive endpoints enforce per-process, per-client fixed-window rate limits.
 paths:
   /health/live:
@@ -109,28 +109,37 @@ paths:
   /api/v1/whatsapp/onboarding/register:
     post:
       operationId: registerWhatsAppMerchant
-      summary: Register a merchant from a verified WhatsApp onboarding session
+      summary: Create an ACTIVE WhatsApp-first merchant account
       description: >-
-        Uses the same email/password registration service as web signup.
-        Creates a PENDING user, business, OWNER membership, verification email
-        job, and reserves the server-derived WhatsApp session atomically.
-        The identity is linked only after email activation. No client-supplied
-        provider, phone number, or WhatsApp identity is accepted.
+        Consumes exactly one server-issued registration_challenge_token from WhatsApp OTP
+        verification or a valid onboarding_token from a signed Meta webhook. Creates the
+        ACTIVE user, ACTIVE business, OWNER membership, unique WhatsApp identity and
+        FIRST_PRODUCT_PENDING onboarding state and browser refresh session atomically.
+        Email is optional contact data. Sets HttpOnly access and refresh cookies as
+        web login does; no credentials appear in JSON. Requires the configured frontend
+        Origin and credentialed requests. No password, email verification job or
+        browser-selected identity. Load GET /api/v1/auth/session after success.
+      parameters:
+        - $ref: '#/components/parameters/RequiredOrigin'
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/WhatsAppRegisterRequest' }
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
       responses:
-        '202':
-          description: Registration received; email verification is required before WhatsApp continuation.
+        '201':
+          description: Account created and browser session established; load /api/v1/auth/session and continue with the first product.
+          headers:
+            Set-Cookie:
+              description: Two HttpOnly cookies, with the same names, flags and paths as web login.
+              schema: { type: string }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/RegisterResponse' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '409': { description: Email, identity, or onboarding-token conflict. }
-        '410': { description: The onboarding token has expired. }
-        '413': { description: Request body exceeds 32 KiB. }
+              schema: { $ref: '#/components/schemas/WhatsAppRegisterResponse' }
+        '400': { description: Invalid profile or invalid, expired, consumed or missing proof. }
+        '403': { description: Missing or untrusted frontend Origin. }
+        '409': { description: Account/contact conflict; no partial account was committed. }
+        '413': { description: Request body exceeds 16 KiB. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { $ref: '#/components/responses/InternalError' }
   /get-started:
@@ -178,40 +187,112 @@ paths:
         '413': { description: Form exceeds 32 KiB. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { description: Completion failed and the transaction was rolled back. }
+  /api/v1/auth/whatsapp-otp/request:
+    post:
+      operationId: requestWhatsAppRegistrationOTP
+      summary: Request a WhatsApp registration code using an approved authentication template
+      description: >-
+        Requires an international E.164 number. Limited by IP and durably by number
+        (default one request/minute, five/hour). Invalidates earlier outstanding proofs
+        for the number. Does not reveal whether an account exists. Never returns an OTP.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [whatsapp_number]
+              properties:
+                whatsapp_number: { type: string, example: '+2348012345678' }
+      responses:
+        '202':
+          description: Authentication template accepted and provider identity bound to the challenge.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [challenge_id, expires_at, message]
+                properties:
+                  challenge_id: { type: string, format: uuid }
+                  expires_at: { type: string, format: date-time }
+                  message: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '413': { description: Request body exceeds 16 KiB. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { description: Template delivery or provider identity resolution unavailable. No phone-to-wa_id fallback. }
+  /api/v1/auth/whatsapp-otp/verify:
+    post:
+      operationId: verifyWhatsAppRegistrationOTP
+      summary: Verify a single-use WhatsApp code and issue a registration proof
+      description: >-
+        Registration purpose only. Code expires after five minutes by default and locks
+        after five failed attempts. Successful verification returns one opaque proof,
+        valid for ten minutes by default. It is not a login/access token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [challenge_id, otp]
+              properties:
+                challenge_id: { type: string, format: uuid }
+                otp: { type: string, pattern: '^[0-9]{6}$', writeOnly: true }
+      responses:
+        '200':
+          description: Verified; no account has been created yet. Do not log or put the proof in a URL.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [registration_challenge_token]
+                properties:
+                  registration_challenge_token: { type: string, minLength: 43, maxLength: 43 }
+        '400': { description: Invalid, expired, locked, undelivered, verified or consumed challenge/code. }
+        '413': { description: Request body exceeds 16 KiB. }
+        '429': { $ref: '#/components/responses/RateLimited' }
   /api/v1/auth/register:
     post:
       operationId: registerMerchant
-      summary: Create a user, business, and OWNER membership
+      summary: Create an ACTIVE WhatsApp-first merchant account
       description: >-
-        Atomically creates a web account and business using required email and
-        password credentials. An optional onboarding_token reserves a WhatsApp
-        onboarding session; provider and sender identity are read only from
-        that trusted session. Email verification completes the identity link.
+        Consumes exactly one server-issued registration_challenge_token from WhatsApp OTP
+        verification or a valid onboarding_token from a signed Meta webhook. Creates the
+        ACTIVE user, ACTIVE business, OWNER membership, unique WhatsApp identity and
+        FIRST_PRODUCT_PENDING onboarding state and browser refresh session atomically.
+        Email is optional contact data. Sets HttpOnly access and refresh cookies as
+        web login does; no credentials appear in JSON. Requires the configured frontend
+        Origin and credentialed requests. No password, email verification job or
+        browser-selected identity. Load GET /api/v1/auth/session after success.
+      parameters:
+        - $ref: '#/components/parameters/RequiredOrigin'
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/RegisterRequest' }
       responses:
-        '202':
-          description: Pending user, business, OWNER membership, verification record, and durable email job were committed.
+        '201':
+          description: Account created and browser session established; load /api/v1/auth/session and continue with the first product.
+          headers:
+            Set-Cookie:
+              description: Two HttpOnly cookies, with the same names, flags and paths as web login.
+              schema: { type: string }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/RegisterResponse' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '409':
-          description: The normalized email is registered, the token is consumed, or the WhatsApp identity is already linked.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              schema: { $ref: '#/components/schemas/WhatsAppRegisterResponse' }
+        '400': { description: Invalid profile or invalid, expired, consumed or missing proof. }
+        '403': { description: Missing or untrusted frontend Origin. }
+        '409': { description: Account/contact conflict; no partial account was committed. }
         '413': { description: Request body exceeds 16 KiB. }
-        '410': { description: The supplied onboarding token has expired. }
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/auth/verify-email:
     post:
       operationId: verifyEmail
-      summary: Activate a pending browser account
+      summary: Activate a legacy pending email/password account
       description: >-
         Atomically consumes the signed, expiring, single-use token, activates
         the pending account, and queues one durable asynchronous welcome email.
@@ -437,50 +518,21 @@ components:
     RegisterRequest:
       type: object
       additionalProperties: false
-      required: [first_name, last_name, business_name, email, password]
+      required: [first_name, last_name, business_name]
+      oneOf:
+        - required: [registration_challenge_token]
+          not: { required: [onboarding_token] }
+        - required: [onboarding_token]
+          not: { required: [registration_challenge_token] }
       properties:
+        registration_challenge_token: { type: string, minLength: 43, maxLength: 43, writeOnly: true }
         onboarding_token: { type: string, minLength: 43, maxLength: 43, writeOnly: true }
         first_name: { type: string, minLength: 1, maxLength: 100 }
         last_name: { type: string, minLength: 1, maxLength: 100 }
         business_name: { type: string, minLength: 1, maxLength: 200 }
-        email: { type: string, format: email, maxLength: 255 }
-        password:
-          type: string
-          format: password
-          minLength: 8
-          maxLength: 72
-          writeOnly: true
-          description: >-
-            Must contain at least one Unicode letter (uppercase or lowercase),
-            one decimal digit, and one punctuation or symbol character.
-            Spaces do not count as symbols. The server requires at least 8
-            characters and no more than 72 UTF-8 bytes for bcrypt compatibility;
-            passwords are not trimmed.
+        email: { type: [string, 'null'], format: email, maxLength: 255 }
     WhatsAppRegisterRequest:
-      type: object
-      additionalProperties: false
-      required: [first_name, last_name, business_name, email, password, onboarding_token]
-      properties:
-        first_name: { type: string, minLength: 1, maxLength: 100 }
-        last_name: { type: string, minLength: 1, maxLength: 100 }
-        business_name: { type: string, minLength: 1, maxLength: 200 }
-        email: { type: string, format: email, maxLength: 255 }
-        password: { $ref: '#/components/schemas/RegisterRequest/properties/password' }
-        onboarding_token: { type: string, minLength: 1, writeOnly: true }
-    LoginRequest:
-      type: object
-      additionalProperties: false
-      required: [email, password]
-      properties:
-        email: { type: string, format: email }
-        password: { type: string, format: password, writeOnly: true }
-    LoginResponse:
-      type: object
-      additionalProperties: false
-      required: [status_code, message]
-      properties:
-        status_code: { type: integer, enum: [200] }
-        message: { type: string, example: Login successful. Welcome back }
+      $ref: '#/components/schemas/RegisterRequest'
     RefreshResponse:
       type: object
       additionalProperties: false
@@ -517,6 +569,8 @@ components:
         membership_role: { type: string, enum: [OWNER, ADMIN, STAFF] }
     RegisterResponse:
       type: object
+      deprecated: true
+      description: Legacy email/password registration response; public merchant registration returns WhatsAppRegisterResponse.
       additionalProperties: false
       required: [status_code, message]
       properties:
@@ -530,7 +584,7 @@ components:
       properties:
         user: { $ref: '#/components/schemas/RegisteredUser' }
         business: { $ref: '#/components/schemas/RegisteredBusiness' }
-        next_step: { type: string, enum: [VERIFY_EMAIL, ADD_FIRST_PRODUCT] }
+        next_step: { type: string, enum: [ADD_FIRST_PRODUCT] }
     RegisteredUser:
       type: object
       required: [id, first_name, last_name, status]

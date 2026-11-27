@@ -356,6 +356,28 @@ func TestProviderStructuredErrorPreservesSafeDiagnosticsAndRedactsRequestData(t 
 	}
 }
 
+func TestInvitationTokenCannotLeakThroughProviderDiagnostics(t *testing.T) {
+	const token = "secret-invitation-token-32-bytes-minimum"
+	var logs bytes.Buffer
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+			"message": "Invalid token " + token, "type": token, "code": 100,
+			"error_data": map[string]string{"details": token, "messaging_product": token},
+			"fbtrace_id": token,
+		}})
+	}))
+	defer server.Close()
+	client := newTestClient(t, server.URL, server.Client(), log.New(&logs, "", 0))
+	err := client.SendCTAURLMessage(context.Background(), "recipient", "Welcome", "Get started", "https://commerce.example/register?token="+token)
+	if err == nil {
+		t.Fatal("provider failure accepted")
+	}
+	if strings.Contains(err.Error()+logs.String(), token) {
+		t.Fatal("invitation token leaked through provider response")
+	}
+}
+
 func TestCTARejectsNonHTTPSURLBeforeSending(t *testing.T) {
 	doer := &countingDoer{}
 	client := newTestClient(t, "https://graph.example.test", doer, discardLogger())

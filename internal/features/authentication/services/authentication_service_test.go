@@ -61,6 +61,16 @@ func TestAuthenticationServiceLoginRejectsIncorrectUnknownAndSuspendedUsers(t *t
 	}
 }
 
+func TestAuthenticationServiceNullPasswordUserCannotUseLegacyLogin(t *testing.T) {
+	repository := newFakeAuthenticationRepository()
+	repository.credential = credentialUser(models.UserStatusActive)
+	repository.credential.PasswordHash = ""
+	service := newTestAuthenticationService(t, repository)
+	if _, err := service.Login(context.Background(), LoginCommand{Email: "contact@example.com", Password: "anything"}); !errors.Is(err, ErrInvalidCredentials) || repository.createCalls != 0 {
+		t.Fatal("passwordless user authenticated through legacy login")
+	}
+}
+
 func TestAuthenticationServicePendingLoginRequestsVerification(t *testing.T) {
 	repository := newFakeAuthenticationRepository()
 	repository.credential = credentialUser(models.UserStatusPending)

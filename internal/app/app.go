@@ -20,6 +20,7 @@ import (
 	"github.com/harzeezco/zeexco_commerce/internal/features/authentication/routes"
 	"github.com/harzeezco/zeexco_commerce/internal/features/authentication/security"
 	"github.com/harzeezco/zeexco_commerce/internal/features/authentication/services"
+	"github.com/harzeezco/zeexco_commerce/internal/features/authentication/whatsappregistration"
 	"github.com/harzeezco/zeexco_commerce/internal/features/identity"
 	"github.com/harzeezco/zeexco_commerce/internal/features/whatsapp/cloudapi"
 	whatsappcontrollers "github.com/harzeezco/zeexco_commerce/internal/features/whatsapp/controllers"
@@ -68,6 +69,18 @@ func New(ctx context.Context) (*App, error) {
 		return nil, fmt.Errorf("configure email verification: %w", err)
 	}
 
+	otpConfig, err := loadWhatsAppOTPConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("configure WhatsApp OTP: %w", err)
+	}
+	otpClient, err := cloudapi.NewClient(cloudapi.ClientConfig{AccessToken: cfg.WhatsAppAccessToken, PhoneNumberID: cfg.WhatsAppPhoneNumberID, APIVersion: cfg.MetaGraphAPIVersion})
+	if err != nil {
+		return nil, fmt.Errorf("configure WhatsApp OTP delivery: %w", err)
+	}
+	if _, err := whatsappregistration.NewService(whatsappregistration.NewRepository(nil, cfg.WhatsAppPhoneNumberID), otpClient, nil, otpConfig); err != nil {
+		return nil, err
+	}
+
 	pool, err := database.Connect(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return nil, err
@@ -86,7 +99,7 @@ func New(ctx context.Context) (*App, error) {
 
 	if migrationReport.LegacyActiveUsersWithoutPassword > 0 {
 		log.Printf(
-			"warning: %d legacy ACTIVE user(s) have no password hash and require explicit account remediation",
+			"database accounts_without_password=%d (WhatsApp-first accounts intentionally support identity authentication)",
 			migrationReport.LegacyActiveUsersWithoutPassword,
 		)
 	}
@@ -145,19 +158,14 @@ func New(ctx context.Context) (*App, error) {
 		pool.Close()
 		return nil, fmt.Errorf("configure activation WhatsApp continuation: %w", err)
 	}
-	registrationRepository := authrepositories.NewRegistrationRepositoryWithVerificationTTL(pool, emailRuntime.ttl)
-	registerService, err := services.NewRegisterService(
-		registrationRepository,
-		passwords,
-	)
+
+	registerService, err := whatsappregistration.NewService(whatsappregistration.NewRepository(pool, cfg.WhatsAppPhoneNumberID), otpClient, nil, otpConfig)
 	if err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("initialize registration: %w", err)
+		return nil, err
 	}
-
-	authController := controllers.NewAuthController(
-		registerService,
-	)
+	registrationController := whatsappregistration.NewController(registerService)
+	registrationController.SetWebSession(authRuntime.tokens, authRuntime.cookie)
 	authenticationRepository := authrepositories.NewAuthenticationRepository(pool)
 	authenticationService, err := services.NewAuthenticationService(
 		authenticationRepository,
@@ -180,8 +188,11 @@ func New(ctx context.Context) (*App, error) {
 
 	mux.Handle(routes.RegisterUser, httpapi.RateLimit(
 		registerLimiter, "register", metrics,
-		http.HandlerFunc(authController.Register),
+		httpapi.RequireOrigin(allowedOrigin, http.HandlerFunc(registrationController.Register)),
 	))
+	mux.Handle("POST /api/v1/auth/whatsapp-otp/request", httpapi.RateLimit(httpapi.NewLimiter(5, rateLimitWindow), "whatsapp_otp_request", metrics, http.HandlerFunc(registrationController.Request)))
+	mux.Handle("POST /api/v1/auth/whatsapp-otp/verify", httpapi.RateLimit(httpapi.NewLimiter(20, rateLimitWindow), "whatsapp_otp_verify", metrics, http.HandlerFunc(registrationController.Verify)))
+
 	mux.Handle(routes.VerifyEmail, httpapi.RateLimit(
 		registerLimiter, "verify_email", metrics,
 		http.HandlerFunc(emailverification.NewController(emailService).Verify),
@@ -254,6 +265,7 @@ func New(ctx context.Context) (*App, error) {
 				return nil, fmt.Errorf("initialize WhatsApp onboarding: %w", err)
 			}
 			whatsappIngestionService.SetIdentityOutcomeHandler(onboardingService)
+			registerService.SetOnboardingRegistrar(onboardingService)
 			onboardingController := whatsapponboarding.NewController(onboardingService, registerService)
 			pageLimiter := httpapi.NewLimiter(onboardingValidateLimit, rateLimitWindow)
 			mux.Handle(whatsapproutes.OnboardingPage, httpapi.RateLimit(
@@ -266,7 +278,7 @@ func New(ctx context.Context) (*App, error) {
 				pageLimiter, "onboarding_validate", metrics, http.HandlerFunc(onboardingController.ValidateAPI),
 			))
 			mux.Handle(whatsapproutes.OnboardingRegister, httpapi.RateLimit(
-				registerLimiter, "register", metrics, http.HandlerFunc(onboardingController.RegisterAPI),
+				registerLimiter, "register", metrics, httpapi.RequireOrigin(allowedOrigin, http.HandlerFunc(registrationController.Register)),
 			))
 		}
 		if whatsAppFlowEnabled {
@@ -280,7 +292,7 @@ func New(ctx context.Context) (*App, error) {
 			}
 			flowController, err := whatsappflows.NewController(
 				flowProtocol,
-				whatsappflows.NewActionHandler(onboardingService),
+				newWhatsAppFlowActionHandler(onboardingService),
 				cfg.MetaAppSecret,
 				log.Default(),
 			)

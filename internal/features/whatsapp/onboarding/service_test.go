@@ -272,8 +272,10 @@ func TestWhatsAppRegistrationValidationAndPasswordlessInput(t *testing.T) {
 	}
 
 	for _, email := range []string{"", " OWNER@Example.com "} {
+		session := &authmodels.RegistrationSession{}
 		input, err := prepareRegistration(RegisterCommand{
-			FirstName: " Ada ", LastName: " Lovelace ",
+			RefreshSession: session,
+			FirstName:      " Ada ", LastName: " Lovelace ",
 			BusinessName: " Analytical Commerce ", Email: email,
 		})
 		if err != nil {
@@ -281,6 +283,9 @@ func TestWhatsAppRegistrationValidationAndPasswordlessInput(t *testing.T) {
 		}
 		if input.PasswordHash != "" {
 			t.Fatal("WhatsApp registration created a password hash")
+		}
+		if input.RefreshSession != session {
+			t.Fatal("onboarding dropped web session before transaction")
 		}
 		if email != "" && input.Email != "owner@example.com" {
 			t.Fatalf("normalized email=%q", input.Email)
@@ -322,8 +327,10 @@ func (f *fakeSessionRepository) PrepareWelcome(_ context.Context, _, _ string, d
 	f.lastDigest = append([]byte(nil), digest...)
 	return WelcomePreparation{Session: Session{ID: "session-id"}, Send: f.sendWelcome}, nil
 }
-func (*fakeSessionRepository) MarkWelcomeSent(context.Context, string, time.Time) error { return nil }
-func (f *fakeSessionRepository) ReleaseWelcomeClaim(context.Context, string) error {
+func (*fakeSessionRepository) MarkWelcomeSent(context.Context, string, []byte, time.Time) error {
+	return nil
+}
+func (f *fakeSessionRepository) ReleaseWelcomeClaim(context.Context, string, []byte) error {
 	f.releaseWelcomeCalls++
 	return nil
 }

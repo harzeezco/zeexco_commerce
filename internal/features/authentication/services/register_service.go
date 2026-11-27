@@ -27,12 +27,14 @@ var (
 )
 
 type RegisterCommand struct {
-	OnboardingToken string
-	FirstName       string
-	LastName        string
-	BusinessName    string
-	Email           string
-	Password        string
+	RefreshSession             *models.RegistrationSession
+	RegistrationChallengeToken string
+	OnboardingToken            string
+	FirstName                  string
+	LastName                   string
+	BusinessName               string
+	Email                      string
+	Password                   string
 }
 
 type ValidationError struct {
@@ -56,6 +58,8 @@ type RegistrationJobNotifier interface {
 	Notify()
 }
 
+// RegisterService preserves legacy email/password registration behavior for
+// compatibility. Public merchant signup uses whatsappregistration.Service.
 type RegisterService struct {
 	repository RegistrationRepository
 	hasher     PasswordHasher
@@ -96,9 +100,7 @@ func (s *RegisterService) Register(
 	return registration, nil
 }
 
-// Prepare applies the canonical browser-registration validation and password
-// hashing rules without persisting anything. Alternate trusted entry paths can
-// reuse these rules while owning a larger atomic transaction.
+// Prepare applies legacy email/password validation and hashing without persisting.
 func (s *RegisterService) Prepare(command RegisterCommand) (models.RegistrationInput, error) {
 	normalized, err := normalizeRegistration(command)
 	if err != nil {
